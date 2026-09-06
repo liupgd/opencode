@@ -63,7 +63,7 @@ describe("Project directory persistence", () => {
     }),
   )
 
-  it.live("stores an opened linked worktree directory", () =>
+  it.live("linked worktree is its own project with its own directory entry", () =>
     Effect.gen(function* () {
       const tmp = yield* tmpdirScoped({ git: true })
       const project = yield* Project.Service
@@ -74,14 +74,15 @@ describe("Project directory persistence", () => {
       )
       yield* Effect.promise(() => $`git worktree add ${worktree} -b project-directory-${Date.now()}`.cwd(tmp).quiet())
 
-      yield* project.fromDirectory(worktree)
+      const opened = yield* project.fromDirectory(worktree)
 
-      expect(yield* directories(main.project.id)).toEqual(
-        [
-          { directory: AbsolutePath.make(tmp), strategy: undefined },
-          { directory: AbsolutePath.make(worktree), strategy: undefined },
-        ].toSorted((a, b) => a.directory.localeCompare(b.directory)),
-      )
+      expect(opened.project.id).not.toBe(main.project.id)
+      expect(yield* directories(main.project.id)).toEqual([
+        { directory: AbsolutePath.make(tmp), strategy: undefined },
+      ])
+      expect(yield* directories(opened.project.id)).toEqual([
+        { directory: AbsolutePath.make(worktree), strategy: undefined },
+      ])
     }),
   )
 
@@ -103,7 +104,7 @@ describe("Project directory persistence", () => {
     }),
   )
 
-  it.live("stores a separately opened clone as a secondary directory", () =>
+  it.live("separate clone is its own project with its own directory entry", () =>
     Effect.gen(function* () {
       const tmp = yield* tmpdirScoped({ git: true })
       const bare = tmp + "-project-directory-bare"
@@ -116,14 +117,15 @@ describe("Project directory persistence", () => {
       const project = yield* Project.Service
       const main = yield* project.fromDirectory(tmp)
 
-      yield* project.fromDirectory(clone)
+      const opened = yield* project.fromDirectory(clone)
 
-      expect(yield* directories(main.project.id)).toEqual(
-        [
-          { directory: AbsolutePath.make(tmp), strategy: undefined },
-          { directory: AbsolutePath.make(clone), strategy: undefined },
-        ].toSorted((a, b) => a.directory.localeCompare(b.directory)),
-      )
+      expect(opened.project.id).not.toBe(main.project.id)
+      expect(yield* directories(main.project.id)).toEqual([
+        { directory: AbsolutePath.make(tmp), strategy: undefined },
+      ])
+      expect(yield* directories(opened.project.id)).toEqual([
+        { directory: AbsolutePath.make(clone), strategy: undefined },
+      ])
     }),
   )
 
@@ -147,36 +149,26 @@ describe("Project directory persistence", () => {
     }),
   )
 
-  it.live("records the active directory under its newly resolved project id", () =>
+  it.live("adding a remote does not change the project id or directory entry", () =>
     Effect.gen(function* () {
       const tmp = yield* tmpdirScoped({ git: true })
       const project = yield* Project.Service
-      yield* project.fromDirectory(tmp)
-      const remoteID = ProjectV2.ID.make(Hash.fast("git-remote:github.com/project-directory-test/collision"))
-      const { db } = yield* Database.Service
-      yield* db
-        .insert(ProjectTable)
-        .values({
-          id: remoteID,
-          worktree: AbsolutePath.make("/tmp/existing"),
-          vcs: "git",
-          time_created: Date.now(),
-          time_updated: Date.now(),
-          sandboxes: [],
-        })
-        .run()
-        .pipe(Effect.orDie)
+      const original = yield* project.fromDirectory(tmp)
       yield* Effect.promise(() =>
         $`git remote add origin git@github.com:project-directory-test/collision.git`.cwd(tmp).quiet(),
       )
 
-      yield* project.fromDirectory(tmp)
+      const reopened = yield* project.fromDirectory(tmp)
 
-      expect(yield* directories(remoteID)).toEqual([{ directory: AbsolutePath.make(tmp), strategy: undefined }])
+      expect(reopened.project.id).toBe(original.project.id)
+      expect(reopened.project.id).toBe(ProjectV2.ID.make(`path-${Hash.fast(tmp)}`))
+      expect(yield* directories(reopened.project.id)).toEqual([
+        { directory: AbsolutePath.make(tmp), strategy: undefined },
+      ])
     }),
   )
 
-  it.live("clears stale directories when the project id changes", () =>
+  it.live("keeps directory entries tied to their original project id when remote is added", () =>
     Effect.gen(function* () {
       const tmp = yield* tmpdirScoped({ git: true })
       const project = yield* Project.Service
@@ -188,15 +180,19 @@ describe("Project directory persistence", () => {
         .values({ project_id: original.project.id, directory: stale })
         .run()
         .pipe(Effect.orDie)
-      const remoteID = ProjectV2.ID.make(Hash.fast("git-remote:github.com/project-directory-test/migration"))
       yield* Effect.promise(() =>
         $`git remote add origin git@github.com:project-directory-test/migration.git`.cwd(tmp).quiet(),
       )
 
-      yield* project.fromDirectory(tmp)
+      const reopened = yield* project.fromDirectory(tmp)
 
-      expect(yield* directories(original.project.id)).toEqual([])
-      expect(yield* directories(remoteID)).toEqual([{ directory: AbsolutePath.make(tmp), strategy: undefined }])
+      expect(reopened.project.id).toBe(original.project.id)
+      expect(yield* directories(reopened.project.id)).toEqual(
+        [
+          { directory: AbsolutePath.make(stale), strategy: undefined },
+          { directory: AbsolutePath.make(tmp), strategy: undefined },
+        ].toSorted((a, b) => a.directory.localeCompare(b.directory)),
+      )
     }),
   )
 })

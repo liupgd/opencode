@@ -26,8 +26,8 @@ const encoder = new TextEncoder()
 const projectTestNode = LayerNode.group([Project.node, Database.node, CrossSpawnSpawner.node])
 const it = testEffect(AppNodeBuilder.build(projectTestNode))
 
-function remoteProjectID(remote: string) {
-  return ProjectV2.ID.make(Hash.fast(`git-remote:${remote}`))
+function pathProjectID(worktree: string) {
+  return ProjectV2.ID.make(`path-${Hash.fast(worktree)}`)
 }
 
 /**
@@ -116,12 +116,12 @@ describe("Project.fromDirectory", () => {
       const result = yield* project.fromDirectory(tmp)
 
       expect(result.project).toBeDefined()
-      expect(result.project.id).toBe(ProjectV2.ID.global)
+      expect(result.project.id).toBe(pathProjectID(tmp))
       expect(result.project.vcs).toBe("git")
       expect(result.project.worktree).toBe(tmp)
 
       const opencodeFile = path.join(tmp, ".git", "opencode")
-      expect(yield* Effect.promise(() => Bun.file(opencodeFile).exists())).toBe(false)
+      expect(yield* Effect.promise(() => Bun.file(opencodeFile).exists())).toBe(true)
     }),
   )
 
@@ -148,7 +148,7 @@ describe("Project.fromDirectory", () => {
     }),
   )
 
-  it.live("derives stable project ID from root commit", () =>
+it.live("derives stable project ID from root commit", () =>
     Effect.gen(function* () {
       const project = yield* Project.Service
       const tmp = yield* tmpdirScoped({ git: true })
@@ -158,7 +158,7 @@ describe("Project.fromDirectory", () => {
     }),
   )
 
-  it.live("prefers normalized origin remote over root commit", () =>
+it.live("uses canonical absolute path as project ID regardless of remote", () =>
     Effect.gen(function* () {
       const project = yield* Project.Service
       const tmp = yield* tmpdirScoped({ git: true })
@@ -166,11 +166,11 @@ describe("Project.fromDirectory", () => {
 
       const result = yield* project.fromDirectory(tmp)
 
-      expect(result.project.id).toBe(remoteProjectID("github.com/Test-Org/Test-Repo"))
+      expect(result.project.id).toBe(pathProjectID(tmp))
     }),
   )
 
-  it.live("normalizes equivalent origin URL forms to the same project ID", () =>
+it.live("separate clones of the same repo at different paths get distinct project IDs", () =>
     Effect.gen(function* () {
       const project = yield* Project.Service
       const ssh = yield* tmpdirScoped({ git: true })
@@ -181,59 +181,12 @@ describe("Project.fromDirectory", () => {
       const result = yield* project.fromDirectory(ssh)
       const next = yield* project.fromDirectory(https)
 
-      expect(result.project.id).toBe(remoteProjectID("github.com/owner/repo"))
-      expect(next.project.id).toBe(result.project.id)
+      expect(result.project.id).toBe(pathProjectID(ssh))
+      expect(next.project.id).toBe(pathProjectID(https))
+      expect(next.project.id).not.toBe(result.project.id)
     }),
   )
 
-  it.live("migrates cached root project data when origin becomes available", () =>
-    Effect.gen(function* () {
-      const { db } = yield* Database.Service
-      const tmp = yield* tmpdirScoped({ git: true })
-      const projects = yield* Project.Service
-      const rootResult = yield* projects.fromDirectory(tmp)
-      const rootProject = rootResult.project
-      const remoteID = remoteProjectID("github.com/acme/app")
-      const sessionID = crypto.randomUUID() as SessionID
-      const workspaceID = WorkspaceV2.ID.ascending()
-
-      yield* db
-        .insert(SessionTable)
-        .values({
-          id: sessionID,
-          project_id: rootProject.id,
-          slug: sessionID,
-          directory: tmp,
-          title: "test",
-          version: "0.0.0-test",
-          time_created: Date.now(),
-          time_updated: Date.now(),
-        })
-        .run()
-        .pipe(Effect.orDie)
-      yield* db
-        .insert(WorkspaceTable)
-        .values({ id: workspaceID, type: "local", name: "test", project_id: rootProject.id })
-        .run()
-        .pipe(Effect.orDie)
-      yield* Effect.promise(() => $`git remote add origin git@github.com:acme/app.git`.cwd(tmp).quiet())
-
-      const result = yield* projects.fromDirectory(tmp)
-
-      expect(result.project.id).toBe(remoteID)
-      expect(
-        yield* db.select().from(ProjectTable).where(eq(ProjectTable.id, rootProject.id)).get().pipe(Effect.orDie),
-      ).toBeUndefined()
-      expect(
-        (yield* db.select().from(SessionTable).where(eq(SessionTable.id, sessionID)).get().pipe(Effect.orDie))
-          ?.project_id,
-      ).toBe(remoteID)
-      expect(
-        (yield* db.select().from(WorkspaceTable).where(eq(WorkspaceTable.id, workspaceID)).get().pipe(Effect.orDie))
-          ?.project_id,
-      ).toBe(remoteID)
-    }),
-  )
 })
 
 describe("Project.fromDirectory git failure paths", () => {
@@ -246,7 +199,7 @@ describe("Project.fromDirectory git failure paths", () => {
       // rev-list fails because HEAD doesn't exist yet: this is the natural scenario.
       const result = yield* project.fromDirectory(tmp)
       expect(result.project.vcs).toBe("git")
-      expect(result.project.id).toBe(ProjectV2.ID.global)
+      expect(result.project.id).toBe(pathProjectID(tmp))
       expect(result.project.worktree).toBe(tmp)
     }),
   )
@@ -313,7 +266,7 @@ describe("Project.fromDirectory with worktrees", () => {
     }),
   )
 
-  it.live("worktree should share project ID with main repo", () =>
+  it.live("worktree gets its own path-based project ID separate from main repo", () =>
     Effect.gen(function* () {
       const project = yield* Project.Service
       const tmp = yield* tmpdirScoped({ git: true })
@@ -333,7 +286,9 @@ describe("Project.fromDirectory with worktrees", () => {
 
       const next = yield* project.fromDirectory(worktreePath)
 
-      expect(next.project.id).toBe(result.project.id)
+      expect(result.project.id).toBe(pathProjectID(tmp))
+      expect(next.project.id).toBe(pathProjectID(worktreePath))
+      expect(next.project.id).not.toBe(result.project.id)
 
       const cache = path.join(tmp, ".git", "opencode")
       const exists = yield* Effect.promise(() => Bun.file(cache).exists())
@@ -341,7 +296,7 @@ describe("Project.fromDirectory with worktrees", () => {
     }),
   )
 
-  it.live("separate clones of the same repo should share project ID", () =>
+  it.live("separate clones of the same repo get distinct path-based project IDs", () =>
     Effect.gen(function* () {
       const project = yield* Project.Service
       const tmp = yield* tmpdirScoped({ git: true })
@@ -358,11 +313,13 @@ describe("Project.fromDirectory with worktrees", () => {
       const result = yield* project.fromDirectory(tmp)
       const next = yield* project.fromDirectory(clone)
 
-      expect(next.project.id).toBe(result.project.id)
+      expect(result.project.id).toBe(pathProjectID(tmp))
+      expect(next.project.id).toBe(pathProjectID(clone))
+      expect(next.project.id).not.toBe(result.project.id)
     }),
   )
 
-  it.live("should accumulate multiple worktrees in sandboxes", () =>
+  it.live("worktrees of same repo are tracked as independent projects", () =>
     Effect.gen(function* () {
       const project = yield* Project.Service
       const tmp = yield* tmpdirScoped({ git: true })
@@ -388,12 +345,16 @@ describe("Project.fromDirectory with worktrees", () => {
       yield* Effect.promise(() => $`git worktree add ${worktree1} -b branch-${Date.now()}`.cwd(tmp).quiet())
       yield* Effect.promise(() => $`git worktree add ${worktree2} -b branch-${Date.now() + 1}`.cwd(tmp).quiet())
 
-      yield* project.fromDirectory(worktree1)
-      const result = yield* project.fromDirectory(worktree2)
+      const first = yield* project.fromDirectory(worktree1)
+      const second = yield* project.fromDirectory(worktree2)
 
-      expect(result.project.worktree).toBe(worktree1)
-      expect(result.project.sandboxes).toContain(worktree2)
-      expect(result.project.sandboxes).not.toContain(tmp)
+      expect(first.project.worktree).toBe(worktree1)
+      expect(first.project.id).toBe(pathProjectID(worktree1))
+      expect(second.project.worktree).toBe(worktree2)
+      expect(second.project.id).toBe(pathProjectID(worktree2))
+      expect(first.project.id).not.toBe(second.project.id)
+      expect(second.project.sandboxes).not.toContain(worktree1)
+      expect(second.project.sandboxes).not.toContain(tmp)
     }),
   )
 })

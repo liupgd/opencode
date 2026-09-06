@@ -12,12 +12,12 @@ import { testEffect } from "./lib/effect"
 
 const it = testEffect(AppNodeBuilder.build(ProjectV2.node))
 
-function remoteID(remote: string) {
-  return ProjectV2.ID.make(Hash.fast(`git-remote:${remote}`))
-}
-
 function abs(value: string) {
   return AbsolutePath.make(value)
+}
+
+function pathID(value: string) {
+  return ProjectV2.ID.make(`path-${Hash.fast(value)}`)
 }
 
 function real(value: string) {
@@ -32,10 +32,6 @@ async function initRepo(dir: string, opts?: { commit?: boolean; remote?: string 
   await $`git config user.name Test`.cwd(dir).quiet()
   if (opts?.commit) await $`git commit --allow-empty -m root`.cwd(dir).quiet()
   if (opts?.remote) await $`git remote add origin ${opts.remote}`.cwd(dir).quiet()
-}
-
-async function rootCommit(dir: string) {
-  return (await $`git rev-list --max-parents=0 HEAD`.cwd(dir).text()).trim()
 }
 
 describe("ProjectV2.resolve", () => {
@@ -56,7 +52,7 @@ describe("ProjectV2.resolve", () => {
     }),
   )
 
-  it.live("returns git global for repo with no commits and no remote", () =>
+  it.live("uses path id for empty git repo with no commits and no remote", () =>
     Effect.gen(function* () {
       const tmp = yield* Effect.acquireRelease(
         Effect.promise(() => tmpdir()),
@@ -67,32 +63,14 @@ describe("ProjectV2.resolve", () => {
 
       const result = yield* project.resolve(abs(tmp.path))
 
-      expect(result.id).toBe(ProjectV2.ID.make("global"))
+      expect(result.id).toBe(pathID(yield* real(tmp.path)))
       expect(result.directory).toBe(yield* real(tmp.path))
       expect(result.previous).toBeUndefined()
       expect(result.vcs?.type).toBe("git")
     }),
   )
 
-  it.live("falls back to root commit when origin is missing", () =>
-    Effect.gen(function* () {
-      const tmp = yield* Effect.acquireRelease(
-        Effect.promise(() => tmpdir()),
-        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-      )
-      yield* Effect.promise(() => initRepo(tmp.path, { commit: true }))
-      const project = yield* ProjectV2.Service
-
-      const result = yield* project.resolve(abs(tmp.path))
-
-      expect(result.id).toBe(ProjectV2.ID.make(yield* Effect.promise(() => rootCommit(tmp.path))))
-      expect(result.directory).toBe(yield* real(tmp.path))
-      expect(result.previous).toBeUndefined()
-      expect(result.vcs?.type).toBe("git")
-    }),
-  )
-
-  it.live("prefers normalized origin over root commit", () =>
+  it.live("uses canonical path as project id regardless of remote", () =>
     Effect.gen(function* () {
       const tmp = yield* Effect.acquireRelease(
         Effect.promise(() => tmpdir()),
@@ -103,14 +81,31 @@ describe("ProjectV2.resolve", () => {
 
       const result = yield* project.resolve(abs(tmp.path))
 
-      expect(result.id).toBe(remoteID("github.com/Acme/App"))
-      expect(result.id).not.toBe(ProjectV2.ID.make(yield* Effect.promise(() => rootCommit(tmp.path))))
+      expect(result.id).toBe(pathID(yield* real(tmp.path)))
       expect(result.directory).toBe(yield* real(tmp.path))
       expect(result.vcs?.type).toBe("git")
     }),
   )
 
-  it.live("normalizes ssh and https remotes to the same id", () =>
+  it.live("uses path id when origin is missing", () =>
+    Effect.gen(function* () {
+      const tmp = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      )
+      yield* Effect.promise(() => initRepo(tmp.path, { commit: true }))
+      const project = yield* ProjectV2.Service
+
+      const result = yield* project.resolve(abs(tmp.path))
+
+      expect(result.id).toBe(pathID(yield* real(tmp.path)))
+      expect(result.directory).toBe(yield* real(tmp.path))
+      expect(result.previous).toBeUndefined()
+      expect(result.vcs?.type).toBe("git")
+    }),
+  )
+
+  it.live("different paths with same git remote produce different project ids", () =>
     Effect.gen(function* () {
       const ssh = yield* Effect.acquireRelease(
         Effect.promise(() => tmpdir()),
@@ -127,12 +122,13 @@ describe("ProjectV2.resolve", () => {
       const a = yield* project.resolve(abs(ssh.path))
       const b = yield* project.resolve(abs(https.path))
 
-      expect(a.id).toBe(remoteID("github.com/owner/repo"))
-      expect(b.id).toBe(a.id)
+      expect(a.id).toBe(pathID(yield* real(ssh.path)))
+      expect(b.id).toBe(pathID(yield* real(https.path)))
+      expect(a.id).not.toBe(b.id)
     }),
   )
 
-  it.live("ignores file remotes and falls back to root commit", () =>
+  it.live("uses path id even with file remote", () =>
     Effect.gen(function* () {
       const tmp = yield* Effect.acquireRelease(
         Effect.promise(() => tmpdir()),
@@ -143,11 +139,11 @@ describe("ProjectV2.resolve", () => {
 
       const result = yield* project.resolve(abs(tmp.path))
 
-      expect(result.id).toBe(ProjectV2.ID.make(yield* Effect.promise(() => rootCommit(tmp.path))))
+      expect(result.id).toBe(pathID(yield* real(tmp.path)))
     }),
   )
 
-  it.live("returns previous cached id from common dir", () =>
+  it.live("does not read cached id from common dir", () =>
     Effect.gen(function* () {
       const tmp = yield* Effect.acquireRelease(
         Effect.promise(() => tmpdir()),
@@ -159,8 +155,8 @@ describe("ProjectV2.resolve", () => {
 
       const result = yield* project.resolve(abs(tmp.path))
 
-      expect(result.previous).toBe(ProjectV2.ID.make("old-id"))
-      expect(result.id).toBe(remoteID("github.com/owner/repo"))
+      expect(result.previous).toBeUndefined()
+      expect(result.id).toBe(pathID(yield* real(tmp.path)))
     }),
   )
 
@@ -195,7 +191,7 @@ describe("ProjectV2.resolve", () => {
     }),
   )
 
-  it.live("linked worktree returns opened worktree directory and previous from common dir", () =>
+  it.live("linked worktree gets its own path-based project id without cache pollution", () =>
     Effect.gen(function* () {
       const tmp = yield* Effect.acquireRelease(
         Effect.promise(() => tmpdir()),
@@ -206,16 +202,44 @@ describe("ProjectV2.resolve", () => {
         Effect.promise(() => $`rm -rf ${worktree}`.quiet().nothrow()).pipe(Effect.ignore),
       )
       yield* Effect.promise(() => initRepo(tmp.path, { commit: true, remote: "git@github.com:owner/repo.git" }))
-      yield* Effect.promise(() => Bun.write(path.join(tmp.path, ".git", "opencode"), "old-id"))
       yield* Effect.promise(() => $`git worktree add ${worktree} -b test-${Date.now()}`.cwd(tmp.path).quiet())
       const project = yield* ProjectV2.Service
 
-      const result = yield* project.resolve(abs(worktree))
+      yield* project.resolve(abs(tmp.path))
+      const worktreeResult = yield* project.resolve(abs(worktree))
 
-      expect(result.directory).toBe(yield* real(worktree))
-      expect(result.previous).toBe(ProjectV2.ID.make("old-id"))
-      expect(result.id).toBe(remoteID("github.com/owner/repo"))
-      expect(result.vcs?.type).toBe("git")
+      expect(worktreeResult.directory).toBe(yield* real(worktree))
+      expect(worktreeResult.previous).toBeUndefined()
+      expect(worktreeResult.id).toBe(pathID(yield* real(worktree)))
+      expect(worktreeResult.vcs?.type).toBe("git")
+    }),
+  )
+
+  it.live("two same-named folders at different paths are distinct projects", () =>
+    Effect.gen(function* () {
+      const parent1 = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      )
+      const parent2 = yield* Effect.acquireRelease(
+        Effect.promise(() => tmpdir()),
+        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+      )
+      const name = "same-name"
+      const dir1 = path.join(parent1.path, name)
+      const dir2 = path.join(parent2.path, name)
+      yield* Effect.promise(() => fs.mkdir(dir1, { recursive: true }))
+      yield* Effect.promise(() => fs.mkdir(dir2, { recursive: true }))
+      yield* Effect.promise(() => initRepo(dir1, { commit: true }))
+      yield* Effect.promise(() => initRepo(dir2, { commit: true }))
+      const project = yield* ProjectV2.Service
+
+      const a = yield* project.resolve(abs(dir1))
+      const b = yield* project.resolve(abs(dir2))
+
+      expect(a.id).toBe(pathID(yield* real(dir1)))
+      expect(b.id).toBe(pathID(yield* real(dir2)))
+      expect(a.id).not.toBe(b.id)
     }),
   )
 })

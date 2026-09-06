@@ -107,15 +107,23 @@ const layer = Layer.effect(
       return root ? ID.make(root) : undefined
     })
 
+    const pathID = Effect.fnUntraced(function* (repo: Git.Repository) {
+      return ID.make(`path-${Hash.fast(repo.worktree)}`)
+    })
+
     const resolve = Effect.fn("Project.resolve")(function* (input: AbsolutePath) {
       const repo = yield* git.repo.discover(input)
       if (!repo) return { id: ID.global, directory: AbsolutePath.make(path.parse(input).root), vcs: undefined }
 
-      const previous = yield* cached(repo.commonDirectory)
-      const id = (yield* remote(repo)) ?? previous ?? (yield* root(repo))
+      // Intentionally do NOT read `.git/opencode` for the previous ID. The
+      // cache is shared by all linked worktrees via git's commonDir, so
+      // reading it would cause worktrees to migrate into each other's
+      // project slots. Path-based identity is deterministic per filesystem
+      // location and does not need an explicit override to stay stable.
+      const id = yield* pathID(repo)
       return {
-        previous,
-        id: id ?? ID.global,
+        previous: undefined,
+        id,
         directory: repo.worktree,
         vcs: { type: "git" as const, store: repo.commonDirectory },
       }
